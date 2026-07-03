@@ -1,5 +1,6 @@
 import requests
 import os
+import time
 from decimal import Decimal
 from datetime import datetime
 import pytz
@@ -91,12 +92,48 @@ def qt_endpoint(api_server, path):
     return f"{base}/v1/{path}"
 
 
+# Questrade intermittently returns transient errors (429 rate limit, 5xx, or a
+# connection blip / brief auth hiccup right after a token refresh). Retry those a
+# few times with linear backoff so a single hiccup doesn't abort the whole run.
+QT_MAX_ATTEMPTS = 3
+QT_RETRY_BACKOFF_SECONDS = 2
+QT_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def qt_get(url, access_token):
+    # GET a Questrade endpoint, retrying transient failures. On success returns the
+    # parsed JSON; if every attempt fails it raises with the real HTTP status/body
+    # (or connection error) instead of letting the caller die on a cryptic KeyError
+    # when it later indexes into an unexpected error payload.
+    headers = {"Authorization": f"Bearer {access_token}"}
+    last_error = None
+    for attempt in range(1, QT_MAX_ATTEMPTS + 1):
+        try:
+            response = requests.get(url, headers=headers, timeout=30)
+        except requests.exceptions.RequestException as exc:
+            last_error = f"request error: {exc}"
+            retryable = True
+        else:
+            if response.status_code == 200:
+                return response.json()
+            last_error = f"HTTP {response.status_code}: {response.text}"
+            retryable = response.status_code in QT_RETRYABLE_STATUS
+
+        if not retryable or attempt == QT_MAX_ATTEMPTS:
+            break
+
+        wait = QT_RETRY_BACKOFF_SECONDS * attempt
+        print(
+            f"Questrade request to {url} failed ({last_error}); "
+            f"retrying in {wait}s (attempt {attempt}/{QT_MAX_ATTEMPTS})...\n"
+        )
+        time.sleep(wait)
+
+    raise Exception(f"Questrade request to {url} failed: {last_error}")
+
+
 def fetch_qt_portfolio_accounts(access_token, api_server):
-    headers = {
-        "Authorization": f"Bearer {access_token}"
-    }
-    response = requests.get(qt_endpoint(api_server, "accounts"), headers=headers)
-    return response.json()
+    return qt_get(qt_endpoint(api_server, "accounts"), access_token)
 
 
 def fetch_ib_portfolio_accounts():
@@ -184,10 +221,7 @@ def fetch_questrade_data():
         qt_portfolio_accounts = fetch_qt_portfolio_accounts(access_token, qt_api_url)
         for account in qt_portfolio_accounts['accounts']:
             account_number = account['number']
-            headers = {
-                "Authorization": f"Bearer {access_token}"
-            }
-            data = requests.get(qt_endpoint(qt_api_url, f"accounts/{account_number}/balances"), headers=headers).json()
+            data = qt_get(qt_endpoint(qt_api_url, f"accounts/{account_number}/balances"), access_token)
             account_desc = 'QT ('+account['type']+')'
             for record in data['combinedBalances']:
                 if record['currency'] == 'CAD':
